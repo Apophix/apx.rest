@@ -5,6 +5,102 @@ export enum HeaderType {
 
 export type TApiClientResult<TData> = [TData | null, Response];
 
+export class StreamResponseError extends Error {
+	constructor(public readonly response: Response) {
+		super("Stream request failed with HTTP " + response.status);
+		this.name = "StreamResponseError";
+	}
+}
+
+async function* readStream(response: Response) {
+	if (!response.ok) return { data: undefined, response };
+	if (!response.body) throw new Error("Response body is null");
+
+	const reader = response.body.getReader();
+	let finished = false;
+	try {
+		while (true) {
+			const { done, value } = await reader.read();
+			if (done) {
+				finished = true;
+				return;
+			}
+			yield value;
+		}
+	} finally {
+		try {
+			if (!finished) await reader.cancel();
+		} finally {
+			reader.releaseLock();
+		}
+	}
+}
+
+// Raw iterators return the failed Response. A for-await loop would lose that return value.
+async function* checkedStream(source: ReturnType<typeof readStream>) {
+	const failure = yield* source;
+	if (failure) throw new StreamResponseError(failure.response);
+}
+
+async function* eventFrames(chunks: AsyncIterable<Uint8Array>, allowLegacy = false) {
+	const decoder = new TextDecoder();
+	let line = "";
+	let afterCR = false;
+	let lines: string[] = [];
+	let first = true;
+	for await (const chunk of chunks) {
+		for (const char of decoder.decode(chunk, { stream: true })) {
+			if (afterCR && char === "\n") {
+				afterCR = false;
+				continue;
+			}
+			afterCR = char === "\r";
+			if (!afterCR && char !== "\n") {
+				line += char;
+				continue;
+			}
+			if (line) {
+				lines.push(line);
+				line = "";
+			} else {
+				if (lines.length) yield lines;
+				lines = [];
+				first = false;
+			}
+		}
+	}
+
+	// Older *Iterable clients also accept one event/id/data record ending in a single newline.
+	if (allowLegacy && first && !line && !decoder.decode() && lines.length === 3 &&
+		lines[0].startsWith("event:") && lines[1].startsWith("id:") && lines[2].startsWith("data:")) {
+		yield lines;
+	}
+}
+
+function parseEvent(lines: string[], id = "") {
+	let event = "";
+	const data: string[] = [];
+	for (const line of lines) {
+		const colon = line.indexOf(":");
+		const field = colon < 0 ? line : line.slice(0, colon);
+		const value = colon < 0 ? "" : line.slice(colon + 1).replace(/^ /, "");
+		if (field === "data") data.push(value);
+		if (field === "event") event = value;
+		if (field === "id" && !value.includes("\0")) id = value;
+	}
+	return { event: event || "message", id, data: data.length ? data.join("\n") : undefined };
+}
+
+/** Read raw SSE fields without JSON decoding. Only a blank line dispatches an event. */
+export async function* readSseEvents(chunks: AsyncIterable<Uint8Array>) {
+	let lastId = "";
+	for await (const lines of eventFrames(chunks)) {
+		const { event, id, data } = parseEvent(lines, lastId);
+		lastId = id;
+		if (data !== undefined) yield { event, id, data };
+	}
+}
+
 export abstract class ApiClient {
 	private _baseUrl: string;
 	private _defaultToUseBearerToken = false;
@@ -287,26 +383,11 @@ export abstract class ApiClient {
 		const url = this.buildUrl(path);
 		options = this.buildRequestOptions(options);
 		const response = await fetch(url, {
+			signal: options.signal,
 			method: "GET",
 			headers: await this.buildHeaders(options),
 		});
-
-		if (!response.ok) {
-			return { data: undefined, response };
-		}
-
-		if (!response.body) {
-			throw new Error("Response body is null");
-		}
-
-		const reader = response.body.getReader();
-		while (true) {
-			const { done, value } = await reader.read();
-			if (done) {
-				break;
-			}
-			yield value;
-		}
+		return yield* readStream(response);
 	}
 
 	public async *postRawIterable(path: string, body: unknown, options?: TApiRequestOptions) {
@@ -318,27 +399,12 @@ export abstract class ApiClient {
 			headers["Content-Type"] = "application/json";
 		}
 		const response = await fetch(url, {
+			signal: options.signal,
 			method: "POST",
 			body: bodyJson,
 			headers,
 		});
-
-		if (!response.body) {
-			throw new Error("Response body is null");
-		}
-
-		if (!response.ok) {
-			return { data: undefined, response };
-		}
-
-		const reader = response.body.getReader();
-		while (true) {
-			const { done, value } = await reader.read();
-			if (done) {
-				break;
-			}
-			yield value;
-		}
+		return yield* readStream(response);
 	}
 
 	public async *putRawIterable(path: string, body: unknown, options?: TApiRequestOptions) {
@@ -350,27 +416,12 @@ export abstract class ApiClient {
 			headers["Content-Type"] = "application/json";
 		}
 		const response = await fetch(url, {
+			signal: options.signal,
 			method: "PUT",
 			body: bodyJson,
 			headers,
 		});
-
-		if (!response.ok) {
-			return { data: undefined, response };
-		}
-
-		if (!response.body) {
-			throw new Error("Response body is null");
-		}
-
-		const reader = response.body.getReader();
-		while (true) {
-			const { done, value } = await reader.read();
-			if (done) {
-				break;
-			}
-			yield value;
-		}
+		return yield* readStream(response);
 	}
 
 	public async *patchRawIterable(path: string, body: unknown, options?: TApiRequestOptions) {
@@ -382,27 +433,12 @@ export abstract class ApiClient {
 			headers["Content-Type"] = "application/json";
 		}
 		const response = await fetch(url, {
+			signal: options.signal,
 			method: "PATCH",
 			body: bodyJson,
 			headers,
 		});
-
-		if (!response.ok) {
-			return { data: undefined, response };
-		}
-
-		if (!response.body) {
-			throw new Error("Response body is null");
-		}
-
-		const reader = response.body.getReader();
-		while (true) {
-			const { done, value } = await reader.read();
-			if (done) {
-				break;
-			}
-			yield value;
-		}
+		return yield* readStream(response);
 	}
 
 	public async *deleteRawIterable(path: string, options?: TApiRequestOptions) {
@@ -413,61 +449,36 @@ export abstract class ApiClient {
 			headers["Content-Type"] = "application/json";
 		}
 		const response = await fetch(url, {
+			signal: options.signal,
 			method: "DELETE",
 			headers,
 		});
-
-		if (!response.ok) {
-			return { data: undefined, response };
-		}
-
-		if (!response.body) {
-			throw new Error("Response body is null");
-		}
-
-		const reader = response.body.getReader();
-		while (true) {
-			const { done, value } = await reader.read();
-			if (done) {
-				break;
-			}
-			yield value;
-		}
+		return yield* readStream(response);
 	}
 
+	/** Receives one complete SSE frame, with line endings normalized to LF. */
 	protected handleResponseChunk<T>(chunk: Uint8Array<ArrayBufferLike>): T {
-		const text = new TextDecoder("utf-8").decode(chunk);
-		if (!text) {
-			throw new Error("Response body is null");
-		}
-		// get the 3rd line of the text
+		const text = new TextDecoder().decode(chunk);
+		if (!text) throw new Error("Response body is null");
 		const lines = text.split("\n");
-		if (lines.length < 3) {
-			throw new Error("Streamed response chunk is not valid.");
-		}
+		const { data } = parseEvent(lines);
+		if (data !== undefined) return JSON.parse(data) as T;
 
-		const jsonLine = lines[2];
-		if (!jsonLine) {
-			throw new Error("Streamed response chunk is not valid.");
-		}
-		// strip data: from the json line
-		const json = jsonLine.substring(jsonLine.indexOf("{"));
-		if (!json) {
-			throw new Error("Streamed response chunk is not valid.");
-		}
-		// parse the json line
-		const data = JSON.parse(json) as T;
-		if (!data) {
-			throw new Error("Streamed response chunk is not valid.");
-		}
+		// Preserve the protected helper's original third-line fallback for direct callers.
+		if (!lines[2]) throw new Error("Streamed response chunk is not valid.");
+		return JSON.parse(lines[2].substring(lines[2].indexOf("{"))) as T;
+	}
 
-		return data;
+	private async *readJsonEvents<T>(source: ReturnType<typeof readStream>) {
+		const encoder = new TextEncoder();
+		for await (const lines of eventFrames(checkedStream(source), true)) {
+			if (!lines.some(line => line === "data" || line.startsWith("data:"))) continue;
+			yield this.handleResponseChunk<T>(encoder.encode(lines.join("\n") + "\n\n"));
+		}
 	}
 
 	public async *getIterable<T>(path: string, options?: TApiRequestOptions): AsyncGenerator<T> {
-		for await (const chunk of this.getRawIterable(path, options)) {
-			yield this.handleResponseChunk<T>(chunk);
-		}
+		yield* this.readJsonEvents<T>(this.getRawIterable(path, options));
 	}
 
 	public async *postIterable<T>(
@@ -475,9 +486,7 @@ export abstract class ApiClient {
 		body: unknown,
 		options?: TApiRequestOptions
 	): AsyncGenerator<T> {
-		for await (const chunk of this.postRawIterable(path, body, options)) {
-			yield this.handleResponseChunk<T>(chunk);
-		}
+		yield* this.readJsonEvents<T>(this.postRawIterable(path, body, options));
 	}
 
 	public async *postFormDataRawIterable(path: string, formData: FormData, options?: TApiRequestOptions) {
@@ -487,27 +496,12 @@ export abstract class ApiClient {
 		// Do NOT set Content-Type — the browser sets it with the multipart boundary
 		delete headers["Content-Type"];
 		const response = await fetch(url, {
+			signal: options.signal,
 			method: "POST",
 			body: formData,
 			headers,
 		});
-
-		if (!response.body) {
-			throw new Error("Response body is null");
-		}
-
-		if (!response.ok) {
-			return { data: undefined, response };
-		}
-
-		const reader = response.body.getReader();
-		while (true) {
-			const { done, value } = await reader.read();
-			if (done) {
-				break;
-			}
-			yield value;
-		}
+		return yield* readStream(response);
 	}
 
 	public async *postFormDataIterable<T>(
@@ -515,9 +509,7 @@ export abstract class ApiClient {
 		formData: FormData,
 		options?: TApiRequestOptions
 	): AsyncGenerator<T> {
-		for await (const chunk of this.postFormDataRawIterable(path, formData, options)) {
-			yield this.handleResponseChunk<T>(chunk);
-		}
+		yield* this.readJsonEvents<T>(this.postFormDataRawIterable(path, formData, options));
 	}
 
 	public async *putIterable<T>(
@@ -525,9 +517,7 @@ export abstract class ApiClient {
 		body: unknown,
 		options?: TApiRequestOptions
 	): AsyncGenerator<T> {
-		for await (const chunk of this.putRawIterable(path, body, options)) {
-			yield this.handleResponseChunk<T>(chunk);
-		}
+		yield* this.readJsonEvents<T>(this.putRawIterable(path, body, options));
 	}
 
 	public async *patchIterable<T>(
@@ -535,15 +525,11 @@ export abstract class ApiClient {
 		body: unknown,
 		options?: TApiRequestOptions
 	): AsyncGenerator<T> {
-		for await (const chunk of this.patchRawIterable(path, body, options)) {
-			yield this.handleResponseChunk<T>(chunk);
-		}
+		yield* this.readJsonEvents<T>(this.patchRawIterable(path, body, options));
 	}
 
 	public async *deleteIterable<T>(path: string, options?: TApiRequestOptions): AsyncGenerator<T> {
-		for await (const chunk of this.deleteRawIterable(path, options)) {
-			yield this.handleResponseChunk<T>(chunk);
-		}
+		yield* this.readJsonEvents<T>(this.deleteRawIterable(path, options));
 	}
 }
 
@@ -554,6 +540,8 @@ export enum EExpectedDataResponseType {
 }
 
 export type TApiRequestOptions = {
+	/** Passed through to fetch for streaming requests. */
+	signal?: AbortSignal;
 	requestHeaders?: Record<string, string>;
 	useBearerToken?: boolean;
 	// not implemented yet

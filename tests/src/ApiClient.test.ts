@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import {
 	ApiClient,
+	readSseEvents,
 	HeaderType,
 	EExpectedDataResponseType,
 	type TApiRequestOptions,
@@ -46,6 +47,8 @@ function makeFetchResponse(
 function makeStreamResponse(chunks: Uint8Array[], ok = true) {
 	let index = 0;
 	const reader = {
+		releaseLock: vi.fn(),
+		cancel: vi.fn(),
 		read: vi.fn().mockImplementation(async () => {
 			if (index < chunks.length) {
 				return { done: false, value: chunks[index++] };
@@ -916,5 +919,83 @@ describe("ApiClient — high-level iterables", () => {
 		const items: { n: number }[] = [];
 		for await (const item of client.deleteIterable<{ n: number }>("s")) { items.push(item); }
 		expect(items).toEqual([{ n: 5 }]);
+	});
+});
+
+describe("ApiClient — SSE framing", () => {
+	const encode = (s: string) => new TextEncoder().encode(s);
+	const client = new TestClient("https://api.example.com/");
+	async function collect<T>(source: AsyncIterable<T>) {
+		const values = [];
+		for await (const value of source) values.push(value);
+		return values;
+	}
+
+	it("delivers both events at every byte split, including inside UTF-8 and CRLF", async () => {
+		const bytes = encode(': ping\r\n\r\nevent: one\r\ndata: {"name":\r\ndata: "a\u00e7\u00e3o"}\r\n\r\ndata: [2]\n\n');
+		for (let cut = 0; cut <= bytes.length; cut++) {
+			mockFetch.mockResolvedValueOnce(makeStreamResponse([bytes.slice(0, cut), bytes.slice(cut)]));
+			expect(await collect(client.getIterable("s")), "cut " + cut).toEqual([{ name: "a\u00e7\u00e3o" }, [2]]);
+		}
+	});
+
+	it("keeps raw names, empty data and last event ID, dropping unfinished events", async () => {
+		const wire = "id: 7\r\revent: note\rdata:  a:b\rdata\r\rid: x\0y\rdata:\r\rid\rdata:z\r\rdata: partial\r";
+		async function* chunks() {
+			for (const byte of encode(wire)) yield Uint8Array.of(byte);
+		}
+		expect(await collect(readSseEvents(chunks()))).toEqual([
+			{ event: "note", data: " a:b\n", id: "7" },
+			{ event: "message", data: "", id: "7" },
+			{ event: "message", data: "z", id: "" },
+		]);
+	});
+
+	it("delivers an event before EOF and cancels when the consumer stops", async () => {
+		const cancel = vi.fn();
+		const body = new ReadableStream<Uint8Array>({
+			start(controller) { controller.enqueue(encode("data: false\n\n")); },
+			cancel,
+		});
+		const signal = new AbortController().signal;
+		mockFetch.mockResolvedValueOnce(new Response(body));
+		for await (const value of client.postIterable("s", {}, { signal })) {
+			expect(value).toBe(false);
+			break;
+		}
+		expect(mockFetch.mock.calls[0][1].signal).toBe(signal);
+		expect(cancel).toHaveBeenCalledOnce();
+		expect(body.locked).toBe(false);
+	});
+
+	it("surfaces the original non-OK response even without a body", async () => {
+		const response = new Response(null, { status: 403 });
+		mockFetch.mockResolvedValueOnce(response);
+		await expect(client.postFormDataIterable("s", new FormData()).next())
+			.rejects.toMatchObject({ name: "StreamResponseError", response });
+	});
+
+	it("rejects invalid JSON in a complete event and releases the reader", async () => {
+		const response = new Response("data: invalid\n\n");
+		mockFetch.mockResolvedValueOnce(response);
+		await expect(client.deleteIterable("s").next()).rejects.toThrow(SyntaxError);
+		expect(response.body!.locked).toBe(false);
+	});
+
+	it("calls subclass hooks once per complete frame, even for multipart requests", async () => {
+		class CustomClient extends TestClient {
+			protected handleResponseChunk<T>(chunk: Uint8Array): T {
+				return new TextDecoder().decode(chunk) as T;
+			}
+		}
+		const custom = new CustomClient("https://api.example.com/");
+		mockFetch.mockResolvedValueOnce(makeStreamResponse([encode(": ping\n\nda"), encode("ta: a\n\ndata: b\n\n")]));
+		expect(await collect(custom.postFormDataIterable<string>("s", new FormData())))
+			.toEqual(["data: a\n\n", "data: b\n\n"]);
+	});
+
+	it("does not emit a truncated second event on clean EOF", async () => {
+		mockFetch.mockResolvedValueOnce(new Response("data: 1\n\nevent: msg\nid: 2\ndata: 2\n"));
+		expect(await collect(client.patchIterable<number>("s", {}))).toEqual([1]);
 	});
 });

@@ -639,25 +639,10 @@ describe("generateOutputString — streamed endpoint", () => {
 });
 
 // ---------------------------------------------------------------------------
-// 12b. Streamed union type with no request body (known gap — partial failure)
-//
-// When a GET endpoint is in streamedEndpoints but has no request body/params,
-// render() falls through to renderResponseOnly() instead of the streamed path.
-//
-// clientMethodName always prepends "*" for streamed endpoints, so the method
-// signature becomes "public async *streamEvents(...)" — but renderResponseOnly
-// produces the wrong body: a Promise return type with no yield.
-//
-// Expected correct behaviour (failing assertions documented below):
-//   • Return type should be AsyncGenerator<EventUnion>, not Promise<TApiClientResult<...>>
-//   • Body should use for-await + yield (an Iterable client call)
-//
-// Assertions that currently PASS despite the bug:
-//   • "async *" is present (clientMethodName adds "*" prefix unconditionally)
-//   • switch()/match() methods on EventUnion (ResponseComponent is correct)
+// 12b. Streamed union type with no request body
 // ---------------------------------------------------------------------------
 
-describe("generateOutputString — streamed union response with no request (known gap)", () => {
+describe("generateOutputString — streamed union response with no request", () => {
 	const doc = {
 		paths: {
 			"/events/stream": {
@@ -697,25 +682,19 @@ describe("generateOutputString — streamed union response with no request (know
 		},
 	};
 
-	it("method signature has async * (clientMethodName adds * for all streamed endpoints)", () => {
-		// Passes incidentally — clientMethodName prepends "*" unconditionally when
-		// isStreamed=true, but renderResponseOnly still uses this name.
+	it("renders an async generator for a configured JSON response", () => {
 		const out = gen(doc, { streamedEndpoints: ["/events/stream"] });
 		expect(out).toContain("async *");
 	});
 
-	it("return type should be AsyncGenerator, not Promise — KNOWN FAILURE", () => {
-		// KNOWN FAILURE: renderResponseOnly is called and emits
-		//   Promise<TApiClientResult<EventUnion>>  instead of  AsyncGenerator<EventUnion>
+	it("returns the union as its generated item type", () => {
 		const out = gen(doc, { streamedEndpoints: ["/events/stream"] });
-		expect(out).toContain("AsyncGenerator<");
+		expect(out).toContain("AsyncGenerator<EventUnion>");
 	});
 
-	it("body should use an iterable client call (for-await + yield) — KNOWN FAILURE", () => {
-		// KNOWN FAILURE: renderResponseOnly emits a plain await + return, not a
-		// for-await loop with yield new EventUnion(chunkDto).
+	it("uses the streaming GET client", () => {
 		const out = gen(doc, { streamedEndpoints: ["/events/stream"] });
-		expect(out).toContain("Iterable<");
+		expect(out).toContain("this.getIterable<");
 	});
 
 	it("EventUnion class has switch() method (ResponseComponent is correctly marked as union)", () => {
@@ -1367,5 +1346,33 @@ describe("generateOutputString — complete small API snapshot", () => {
 		out = gen(doc, { clientName: "TodoClient" });
 		expect(out.startsWith("// ------")).toBe(true);
 		expect(out.trimEnd().endsWith("}")).toBe(true);
+	});
+});
+
+// SSE operations can advertise the event schema independently of a JSON response.
+describe("generateOutputString — SSE response schema", () => {
+	function feed(mixed: boolean, streamedEndpoints: string[] = []) {
+		const schema = (name: string) => ({ schema: { $ref: "#/components/schemas/" + name } });
+		const content = {
+			"text/event-stream": schema("Tick"),
+			...(mixed ? { "application/json": schema("Summary") } : {}),
+		};
+		const model = { type: "object", properties: { value: { type: "string" } } };
+		return gen({
+			paths: { "/feed": { get: { operationId: "feed", responses: { "200": { content } } } } },
+			components: { schemas: { Tick: model, Summary: model } },
+		}, { streamedEndpoints });
+	}
+
+	it("streams an SSE-only response and forwards request options", () => {
+		const out = feed(false);
+		expect(out).toContain("async *feedStream(options?: TApiRequestOptions): AsyncGenerator<Tick>");
+		expect(out).toContain("this.getIterable<");
+		expect(out).toContain("(`feed`, options)");
+	});
+
+	it("keeps JSON as the default when both types are present, unless explicitly streamed", () => {
+		expect(feed(true)).toContain("Promise<TApiClientResult<Summary>>");
+		expect(feed(true, ["/feed"])).toContain("AsyncGenerator<Tick>");
 	});
 });

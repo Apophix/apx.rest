@@ -506,6 +506,13 @@ export function generateOutputString(openApiDocument: any, opts: TGeneratorOptio
 				: {};
 			const responseContents = operation.responses;
 			const responseInnerContents = Array.from(Object.values(responseContents))[0] as any;
+			const content = responseInnerContents.content;
+			const streamRef = content?.["text/event-stream"]?.schema?.$ref;
+			const jsonRef = content?.["application/json"]?.schema?.$ref;
+			// Preserve the JSON default when the operation offers both representations.
+			const isStreamed = streamedEndpoints.includes(endpoint) ||
+				(!!streamRef && !content["application/json"]);
+			const responseRef = isStreamed ? streamRef ?? jsonRef : jsonRef;
 
 			const formRequest = endpointToFormRequestNameMap.get(operation.operationId);
 			let requestComponentName = requestInnerContents.schema?.$ref?.split("/").pop();
@@ -520,12 +527,8 @@ export function generateOutputString(openApiDocument: any, opts: TGeneratorOptio
 					parameters: operation.parameters,
 					operationId: operation.operationId,
 					requestComponentName: requestComponentName,
-					responseComponentName: responseInnerContents.content?.[
-						"application/json"
-					]?.schema?.$ref
-						?.split("/")
-						.pop(),
-					isStreamed: streamedEndpoints.includes(endpoint),
+					responseComponentName: responseRef?.split("/").pop(),
+					isStreamed,
 					isFormEndpoint: !!formRequest,
 				})
 			);
